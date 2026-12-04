@@ -41,6 +41,7 @@ button.gps{background:#0f766e}
   <div>
     <button onclick="cargar()">Cargar paquetes</button>
     <button class="sec" onclick="ejemplo()">Usar ejemplo</button>
+    <p class="small" id="cargaInfo"></p>
   </div>
 </div>
 <div class="card hidden" id="geoCard">
@@ -97,12 +98,15 @@ function ejemplo(){
   cargar();
 }
 function cargar(){
-  const lineas = $('input').value.split('\n').map(l=>l.trim()).filter(Boolean);
+  const lineas = $('input').value.replace(/\r/g,'\n').split(/\n+/).map(l=>l.replace(/\u00a0/g,' ').trim()).filter(Boolean);
   paquetes = [];
+  const noLeidas = [];
   for(const l of lineas){
-    const m = l.match(/^(\d+)\s*[-–:]\s*(.+)$/);
+    const m = l.match(/^(\d+)\s*(?:[-‐‑–—:.)]\s*|\s+)(.+)$/);
     if(m) paquetes.push({num:parseInt(m[1]), dir:m[2].trim()});
+    else noLeidas.push(l);
   }
+  window._noLeidas = noLeidas;
   if(!paquetes.length){ alert('No encontré paquetes. Usa el formato: número - dirección'); return; }
   const mapa = new Map();
   for(const p of paquetes){
@@ -119,6 +123,7 @@ function cargar(){
   $('optCard').classList.remove('hidden');
   $('mapCard').classList.remove('hidden');
   $('resumen').textContent = '';
+  $('cargaInfo').textContent = `Cargados: ${paquetes.length} paquetes en ${paradas.length} paradas.` + (noLeidas.length ? ` No reconocidas (${noLeidas.length}): ${noLeidas.join(' | ')}` : '');
   pintar();
 }
 function aplicarCache(s){
@@ -299,7 +304,7 @@ function pintarLista(){
     const pk = `<span class="pk">${etiqueta} ${s.paquetes.join(', ')}</span>`;
     const clase = !ubicada ? 'sinub' : s.estado==='entregado' ? 'entregado' : s.estado==='fallido' ? 'fallido' : '';
     html += `<div class="stop ${clase}">
-      <div class="stopHead">Parada ${i+1}${ubicada ? '' : ' · <span class="warnTxt">${s.lat != null ? 'fuera de Córdoba Capital' : 'sin ubicar'}</span>'}</div>
+      <div class="stopHead">Parada ${i+1}${ubicada ? '' : ' · <span class="warnTxt">' + (s.lat != null ? 'fuera de Córdoba Capital' : 'sin ubicar') + '</span>'}</div>
       <div>${pk}</div>
       <div class="addr">${s.dir}</div>`;
     if(ubicada){
