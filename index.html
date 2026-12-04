@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="es">
 <head>
@@ -35,7 +34,6 @@ button.gps{background:#0f766e}
 <body>
 <header><h1>Ruta de entregas · Córdoba Capital</h1></header>
 <main>
-
 <div class="card">
   <p><b>1. Pega tus paquetes</b>, una línea por paquete. Formato: <code>número - dirección</code></p>
   <p class="small">Se agrega automáticamente «, Córdoba, Argentina» para ubicar cada dirección.</p>
@@ -45,7 +43,6 @@ button.gps{background:#0f766e}
     <button class="sec" onclick="ejemplo()">Usar ejemplo</button>
   </div>
 </div>
-
 <div class="card hidden" id="geoCard">
   <p><b>2. Ubicar direcciones y tu GPS</b></p>
   <button class="gps" onclick="activarGps()">Activar mi GPS</button>
@@ -53,7 +50,6 @@ button.gps{background:#0f766e}
   <button onclick="geocodificarTodas()">Ubicar direcciones en el mapa</button>
   <p class="small" id="geoInfo"></p>
 </div>
-
 <div class="card hidden" id="optCard">
   <p><b>3. Optimizar ruta</b></p>
   <label><input type="checkbox" id="desdeGps" checked> Empezar desde mi ubicación actual</label><br><br>
@@ -64,29 +60,27 @@ button.gps{background:#0f766e}
   <div class="summary" id="resumen"></div>
   <div class="summary" id="progreso"></div>
 </div>
-
 <div class="card hidden" id="mapCard">
   <svg id="mapa" class="map" viewBox="0 0 360 300"></svg>
   <p class="small">Mapa con las ubicaciones reales (coordenadas). Azul = tú, números = orden de parada. Verde = entregado, rojo = no entregado.</p>
 </div>
-
 <div id="ruta"></div>
 </main>
-
 <script>
 const $ = id => document.getElementById(id);
 const CENTRO = {lat:-31.4201, lng:-64.1888};   // centro de Córdoba Capital
 const VIEWBOX = "-64.36,-31.33,-64.10,-31.52"; // caja aproximada de la ciudad
+const CACHE_KEY = 'geoCacheCba_v2';
+const LIMITES = {minLat:-31.52, maxLat:-31.33, minLng:-64.30, maxLng:-64.10}; // solo Córdoba Capital
+const dentroLimites = (lat,lng) => lat!=null && lng!=null && lat>=LIMITES.minLat && lat<=LIMITES.maxLat && lng>=LIMITES.minLng && lng<=LIMITES.maxLng;
 const VEL = 25;                                // km/h urbano (fallback)
 let paquetes = [];      // {num, dir}
 let paradas = [];       // {dir, lat, lng, paquetes:[], estado, orden}
 let ordenActual = [];   // paradas en el orden mostrado
 let miPos = null;       // {lat, lng, acc}
-let geoCache = JSON.parse(localStorage.getItem('geoCacheCba') || '{}');
-
+let geoCache = JSON.parse(localStorage.getItem(CACHE_KEY) || '{}');
 const norm = s => s.trim().toLowerCase().replace(/\s+/g,' ');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-
 function ejemplo(){
   $('input').value =
 `8 - Av. Colón 1500
@@ -102,7 +96,6 @@ function ejemplo(){
 7 - Obispo Trejo 200`;
   cargar();
 }
-
 function cargar(){
   const lineas = $('input').value.split('\n').map(l=>l.trim()).filter(Boolean);
   paquetes = [];
@@ -111,7 +104,6 @@ function cargar(){
     if(m) paquetes.push({num:parseInt(m[1]), dir:m[2].trim()});
   }
   if(!paquetes.length){ alert('No encontré paquetes. Usa el formato: número - dirección'); return; }
-
   const mapa = new Map();
   for(const p of paquetes){
     const key = norm(p.dir);
@@ -123,19 +115,16 @@ function cargar(){
   ordenActual = paradas.map((s,i) => ({...s, orden:i+1}));
   ordenActual = paradas;
   paradas.forEach((s,i)=> s.orden = i+1);
-
   $('geoCard').classList.remove('hidden');
   $('optCard').classList.remove('hidden');
   $('mapCard').classList.remove('hidden');
   $('resumen').textContent = '';
   pintar();
 }
-
 function aplicarCache(s){
   const c = geoCache[norm(s.dir)];
-  if(c){ s.lat = c.lat; s.lng = c.lng; }
+  if(c && dentroLimites(c.lat, c.lng)){ s.lat = c.lat; s.lng = c.lng; }
 }
-
 /* ---------- GPS del teléfono ---------- */
 function activarGps(){
   if(!navigator.geolocation){ $('gpsInfo').textContent = 'Este navegador no tiene GPS.'; return; }
@@ -150,26 +139,36 @@ function activarGps(){
     {enableHighAccuracy:true, maximumAge:5000, timeout:15000}
   );
 }
-
-/* ---------- Geocodificación (OpenStreetMap Nominatim, sesgada a Córdoba) ---------- */
+/* ---------- Geocodificación (OpenStreetMap Nominatim, solo Córdoba Capital) ---------- */
+function esCordobaCapital(x){
+  const lat = parseFloat(x.lat), lng = parseFloat(x.lon);
+  if(!dentroLimites(lat, lng)) return false;
+  const a = x.address || {};
+  const ciudad = (a.city || a.town || a.village || '').toLowerCase();
+  const depto = (a.county || '').toLowerCase();
+  const provincia = (a.state || '').toLowerCase();
+  if(!provincia.includes('córdoba') && !provincia.includes('cordoba')) return false;
+  return ciudad === 'córdoba' || ciudad === 'cordoba' || depto.includes('capital');
+}
 async function geocodificar(s){
   const key = norm(s.dir);
-  if(geoCache[key]){ aplicarCache(s); return true; }
+  if(geoCache[key] && dentroLimites(geoCache[key].lat, geoCache[key].lng)){ aplicarCache(s); return true; }
   const q = encodeURIComponent(s.dir + ', Córdoba, Argentina');
-  const url = `https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=ar&viewbox=${VIEWBOX}&q=${q}`;
+  const url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=5&countrycodes=ar&bounded=1&viewbox=${VIEWBOX}&q=${q}`;
   const r = await fetch(url, {headers:{'Accept-Language':'es'}});
   const j = await r.json();
-  if(j.length){
-    geoCache[key] = {lat:parseFloat(j[0].lat), lng:parseFloat(j[0].lon)};
-    localStorage.setItem('geoCacheCba', JSON.stringify(geoCache));
+  // Solo se acepta un resultado que esté dentro de la ciudad de Córdoba Capital
+  const bueno = j.find(esCordobaCapital);
+  if(bueno){
+    geoCache[key] = {lat:parseFloat(bueno.lat), lng:parseFloat(bueno.lon)};
+    localStorage.setItem(CACHE_KEY, JSON.stringify(geoCache));
     aplicarCache(s);
     return true;
   }
   return false;
 }
-
 async function geocodificarTodas(){
-  const pend = paradas.filter(s => s.lat == null);
+  const pend = paradas.filter(s => !dentroLimites(s.lat, s.lng));
   if(!pend.length){ $('geoInfo').textContent = 'Todas las direcciones ya están ubicadas.'; return; }
   let ok=0, fail=0, err=0;
   for(let i=0; i<pend.length; i++){
@@ -178,10 +177,9 @@ async function geocodificarTodas(){
     catch(e){ err++; if(err>=3) break; }
     await sleep(1100); // Nominatim pide máximo 1 consulta por segundo
   }
-  $('geoInfo').textContent = `Ubicadas: ${ok} · No encontradas: ${fail}` + (err ? ` · Errores de conexión: ${err}` : '');
+  $('geoInfo').textContent = `Ubicadas en Córdoba Capital: ${ok} · Fuera de Córdoba Capital o no encontradas: ${fail}` + (err ? ` · Errores de conexión: ${err}` : '');
   pintar();
 }
-
 async function corregir(s){
   const nuevo = prompt('Corrige la dirección (calle y altura):', s.dir);
   if(!nuevo) return;
@@ -190,7 +188,6 @@ async function corregir(s){
   try{ await geocodificar(s); }catch(e){ alert('Sin conexión: intenta de nuevo.'); }
   pintar();
 }
-
 /* ---------- Distancias reales (OSRM) con respaldo en línea recta ---------- */
 function hav(a,b){
   const R=6371, rad=x=>x*Math.PI/180;
@@ -218,22 +215,20 @@ async function matriz(nodos){
     return matrizEstimada(nodos);
   }
 }
-
 /* ---------- Optimización: vecino más cercano + 2-opt ---------- */
 async function calcularRuta(){
-  const ubic = paradas.filter(s => s.lat != null);
-  const sin  = paradas.filter(s => s.lat == null);
+  const ubic = paradas.filter(s => dentroLimites(s.lat, s.lng));
+  const sin  = paradas.filter(s => !dentroLimites(s.lat, s.lng));
+  if(sin.length && !ubic.length){ alert('Ninguna dirección está en Córdoba Capital. Revisa las direcciones o corrígelas.'); return; }
   if(!ubic.length){ alert('Primero ubica las direcciones (paso 2).'); return; }
   const w = $('peso').value/100;
   const conGps = $('desdeGps').checked && miPos;
   const nodos = conGps ? [{lat:miPos.lat, lng:miPos.lng}, ...ubic] : ubic;
   const offset = conGps ? 1 : 0;
   const n = nodos.length;
-
   $('resumen').textContent = 'Calculando ruta…';
   const M = await matriz(nodos);
   const c = (i,j) => w*M.min[i][j] + (1-w)*M.km[i][j]*3;
-
   const costeRuta = r => { let t=0; for(let i=0;i<r.length-1;i++) t+=c(r[i],r[i+1]); return t; };
   // Mejora una ruta con 2-opt y reubicación de segmentos (Or-opt) hasta que no haya mejoras
   const mejorar = r0 => {
@@ -275,23 +270,19 @@ async function calcularRuta(){
     const cc = costeRuta(r);
     if(cc < mejorCoste){ mejorCoste = cc; ruta = r; }
   }
-
   // Totales reales de la ruta
   let km=0, min=0;
   for(let i=0;i<ruta.length-1;i++){ km+=M.km[ruta[i]][ruta[i+1]]; min+=M.min[ruta[i]][ruta[i+1]]; }
-
   const ordenUbic = ruta.filter(i => i>=offset).map(i => nodos[i]);
   ordenActual = [...ordenUbic, ...sin];
   ordenActual.forEach((s,i)=> s.orden = i+1);
-
   const h = Math.floor(min/60), m = Math.round(min%60);
   $('resumen').textContent =
     `Total: ${paquetes.length} paquetes · ${paradas.length} paradas · ${km.toFixed(1)} km · ${h} h ${m} min` +
     (M.real ? ' (distancias por calles)' : ' (estimado en línea recta, sin conexión)');
-  if(sin.length) $('resumen').textContent += ` · ${sin.length} sin ubicar al final`;
+  if(sin.length) $('resumen').textContent += ` · ${sin.length} sin ubicar o fuera de Córdoba Capital, al final`;
   pintar();
 }
-
 /* ---------- Pantalla ---------- */
 function pintar(){
   pintarLista();
@@ -300,16 +291,15 @@ function pintar(){
   const entregados = ordenActual.filter(s=>s.estado==='entregado').length;
   $('progreso').textContent = total ? `Entregadas: ${entregados} de ${total} paradas` : '';
 }
-
 function pintarLista(){
   let html = `<div class="card"><b>${ordenActual.some(s=>s.orden && s.orden!==0) && $('resumen').textContent.startsWith('Total') ? 'Ruta optimizada' : 'Orden original'}</b></div>`;
   ordenActual.forEach((s,i)=>{
-    const ubicada = s.lat != null;
+    const ubicada = dentroLimites(s.lat, s.lng);
     const etiqueta = s.paquetes.length>1 ? 'Paquetes' : 'Paquete';
     const pk = `<span class="pk">${etiqueta} ${s.paquetes.join(', ')}</span>`;
     const clase = !ubicada ? 'sinub' : s.estado==='entregado' ? 'entregado' : s.estado==='fallido' ? 'fallido' : '';
     html += `<div class="stop ${clase}">
-      <div class="stopHead">Parada ${i+1}${ubicada ? '' : ' · <span class="warnTxt">sin ubicar</span>'}</div>
+      <div class="stopHead">Parada ${i+1}${ubicada ? '' : ' · <span class="warnTxt">${s.lat != null ? 'fuera de Córdoba Capital' : 'sin ubicar'}</span>'}</div>
       <div>${pk}</div>
       <div class="addr">${s.dir}</div>`;
     if(ubicada){
@@ -323,22 +313,18 @@ function pintarLista(){
   });
   $('ruta').innerHTML = html;
 }
-
 function marcar(i,estado){
   ordenActual[i].estado = estado;
   pintar();
 }
-
 function corregirI(i){ corregir(ordenActual[i]); }
-
 function navegar(i){
   const s = ordenActual[i];
   window.open(`https://www.google.com/maps/dir/?api=1&destination=${s.lat},${s.lng}&travelmode=driving`, '_blank');
 }
-
 function pintarMapa(){
   const svg = $('mapa');
-  const ubic = ordenActual.filter(s => s.lat != null);
+  const ubic = ordenActual.filter(s => dentroLimites(s.lat, s.lng));
   const pts = ubic.map(s => ({lat:s.lat, lng:s.lng, n:s.orden, s}));
   if(miPos) pts.unshift({lat:miPos.lat, lng:miPos.lng, origen:true});
   if(!pts.length){
@@ -353,7 +339,6 @@ function pintarMapa(){
   const sc = Math.min((W-2*pad)/rx, (H-2*pad)/ry);
   const offX = (W-rx*sc)/2, offY = (H-ry*sc)/2;
   pts.forEach(p=>{ p.x = offX + (p.lng*k-minX)*sc; p.y = offY + (-p.lat-minY)*sc; });
-
   let g = `<rect width="${W}" height="${H}" fill="#eef2f7"/>`;
   g += `<polyline fill="none" stroke="#1f6feb" stroke-width="2" stroke-dasharray="4 3" points="${pts.map(p=>p.x.toFixed(1)+','+p.y.toFixed(1)).join(' ')}"/>`;
   pts.forEach(p=>{
