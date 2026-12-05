@@ -32,7 +32,7 @@ button.gps{background:#0f766e}
 </style>
 </head>
 <body>
-<header><h1>Ruta de entregas · Córdoba Capital</h1></header>
+<header><h1>Ruta de entregas · Córdoba</h1></header>
 <main>
 <div class="card">
   <p><b>1. Pega tus paquetes</b>, una línea por paquete. Formato: <code>número - dirección</code></p>
@@ -48,6 +48,9 @@ button.gps{background:#0f766e}
   <p><b>2. Ubicar direcciones y tu GPS</b></p>
   <button class="gps" onclick="activarGps()">Activar mi GPS</button>
   <p class="small" id="gpsInfo">GPS apagado.</p>
+  <label>Radio alrededor de tu GPS: <b><span id="radioV">10</span> km</b></label><br>
+  <input type="range" id="radio" min="2" max="25" value="10" oninput="radioV.textContent=this.value; pintar()">
+  <p class="small">Solo se usan paradas dentro de este radio. Para Villa Allende, Saldán u otra zona cercana sube el radio (hasta 25 km).</p>
   <button onclick="geocodificarTodas()">Ubicar direcciones en el mapa</button>
   <p class="small" id="geoInfo"></p>
 </div>
@@ -70,10 +73,22 @@ button.gps{background:#0f766e}
 <script>
 const $ = id => document.getElementById(id);
 const CENTRO = {lat:-31.4201, lng:-64.1888};   // centro de Córdoba Capital
-const VIEWBOX = "-64.36,-31.33,-64.10,-31.52"; // caja aproximada de la ciudad
 const CACHE_KEY = 'geoCacheCba_v2';
-const LIMITES = {minLat:-31.52, maxLat:-31.33, minLng:-64.30, maxLng:-64.10}; // solo Córdoba Capital
-const dentroLimites = (lat,lng) => lat!=null && lng!=null && lat>=LIMITES.minLat && lat<=LIMITES.maxLat && lng>=LIMITES.minLng && lng<=LIMITES.maxLng;
+const BUSQUEDA_KM = 25;                      // al buscar direcciones se mira hasta 25 km alrededor de tu punto
+const referencia = () => miPos || CENTRO;    // tu GPS, o el centro de Córdoba si aún no lo tienes
+const radioKm = () => parseFloat($('radio').value) || 10;
+const distKm = (a,b) => {
+  const R=6371, rad=x=>x*Math.PI/180;
+  const dLat=rad(b.lat-a.lat), dLng=rad(b.lng-a.lng);
+  const h=Math.sin(dLat/2)**2+Math.cos(rad(a.lat))*Math.cos(rad(b.lat))*Math.sin(dLng/2)**2;
+  return 2*R*Math.asin(Math.sqrt(h));
+};
+const tieneCoords = s => s.lat!=null && s.lng!=null;
+const dentroLimites = (lat,lng) => lat!=null && lng!=null && distKm(referencia(), {lat,lng}) <= radioKm(); // dentro del radio elegido
+const viewbox = () => { // caja de búsqueda de Nominatim alrededor de tu punto (oeste,norte,este,sur)
+  const r = referencia(), dLat = BUSQUEDA_KM/111, dLng = BUSQUEDA_KM/(111*Math.cos(r.lat*Math.PI/180));
+  return `${r.lng-dLng},${r.lat+dLat},${r.lng+dLng},${r.lat-dLat}`;
+};
 const VEL = 25;                                // km/h urbano (fallback)
 let paquetes = [];      // {num, dir}
 let paradas = [];       // {dir, lat, lng, paquetes:[], estado, orden}
@@ -128,7 +143,7 @@ function cargar(){
 }
 function aplicarCache(s){
   const c = geoCache[norm(s.dir)];
-  if(c && dentroLimites(c.lat, c.lng)){ s.lat = c.lat; s.lng = c.lng; }
+  if(c){ s.lat = c.lat; s.lng = c.lng; }
 }
 /* ---------- GPS del teléfono ---------- */
 function activarGps(){
@@ -144,26 +159,20 @@ function activarGps(){
     {enableHighAccuracy:true, maximumAge:5000, timeout:15000}
   );
 }
-/* ---------- Geocodificación (OpenStreetMap Nominatim, solo Córdoba Capital) ---------- */
-function esCordobaCapital(x){
-  const lat = parseFloat(x.lat), lng = parseFloat(x.lon);
-  if(!dentroLimites(lat, lng)) return false;
-  const a = x.address || {};
-  const ciudad = (a.city || a.town || a.village || '').toLowerCase();
-  const depto = (a.county || '').toLowerCase();
-  const provincia = (a.state || '').toLowerCase();
-  if(!provincia.includes('córdoba') && !provincia.includes('cordoba')) return false;
-  return ciudad === 'córdoba' || ciudad === 'cordoba' || depto.includes('capital');
+/* ---------- Geocodificación (OpenStreetMap Nominatim, provincia de Córdoba dentro del área de búsqueda) ---------- */
+function esCordobaProvincia(x){
+  const provincia = ((x.address || {}).state || '').toLowerCase();
+  return provincia.includes('córdoba') || provincia.includes('cordoba');
 }
 async function geocodificar(s){
   const key = norm(s.dir);
-  if(geoCache[key] && dentroLimites(geoCache[key].lat, geoCache[key].lng)){ aplicarCache(s); return true; }
+  if(geoCache[key]){ aplicarCache(s); return true; }
   const q = encodeURIComponent(s.dir + ', Córdoba, Argentina');
-  const url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=5&countrycodes=ar&bounded=1&viewbox=${VIEWBOX}&q=${q}`;
+  const url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=5&countrycodes=ar&bounded=1&viewbox=${viewbox()}&q=${q}`;
   const r = await fetch(url, {headers:{'Accept-Language':'es'}});
   const j = await r.json();
-  // Solo se acepta un resultado que esté dentro de la ciudad de Córdoba Capital
-  const bueno = j.find(esCordobaCapital);
+  // Solo se acepta un resultado de la provincia de Córdoba dentro del área de búsqueda
+  const bueno = j.find(x => esCordobaProvincia(x) && distKm(referencia(), {lat:parseFloat(x.lat), lng:parseFloat(x.lon)}) <= BUSQUEDA_KM);
   if(bueno){
     geoCache[key] = {lat:parseFloat(bueno.lat), lng:parseFloat(bueno.lon)};
     localStorage.setItem(CACHE_KEY, JSON.stringify(geoCache));
@@ -173,7 +182,7 @@ async function geocodificar(s){
   return false;
 }
 async function geocodificarTodas(){
-  const pend = paradas.filter(s => !dentroLimites(s.lat, s.lng));
+  const pend = paradas.filter(s => !tieneCoords(s));
   if(!pend.length){ $('geoInfo').textContent = 'Todas las direcciones ya están ubicadas.'; return; }
   let ok=0, fail=0, err=0;
   for(let i=0; i<pend.length; i++){
@@ -182,7 +191,7 @@ async function geocodificarTodas(){
     catch(e){ err++; if(err>=3) break; }
     await sleep(1100); // Nominatim pide máximo 1 consulta por segundo
   }
-  $('geoInfo').textContent = `Ubicadas en Córdoba Capital: ${ok} · Fuera de Córdoba Capital o no encontradas: ${fail}` + (err ? ` · Errores de conexión: ${err}` : '');
+  $('geoInfo').textContent = `Ubicadas: ${ok} · No encontradas en Córdoba: ${fail}` + (err ? ` · Errores de conexión: ${err}` : '');
   pintar();
 }
 async function corregir(s){
@@ -224,7 +233,7 @@ async function matriz(nodos){
 async function calcularRuta(){
   const ubic = paradas.filter(s => dentroLimites(s.lat, s.lng));
   const sin  = paradas.filter(s => !dentroLimites(s.lat, s.lng));
-  if(sin.length && !ubic.length){ alert('Ninguna dirección está en Córdoba Capital. Revisa las direcciones o corrígelas.'); return; }
+  if(sin.length && !ubic.length){ alert('Ninguna dirección está dentro del radio. Activa el GPS, revisa las direcciones o aumenta el radio.'); return; }
   if(!ubic.length){ alert('Primero ubica las direcciones (paso 2).'); return; }
   const w = $('peso').value/100;
   const conGps = $('desdeGps').checked && miPos;
@@ -285,7 +294,7 @@ async function calcularRuta(){
   $('resumen').textContent =
     `Total: ${paquetes.length} paquetes · ${paradas.length} paradas · ${km.toFixed(1)} km · ${h} h ${m} min` +
     (M.real ? ' (distancias por calles)' : ' (estimado en línea recta, sin conexión)');
-  if(sin.length) $('resumen').textContent += ` · ${sin.length} sin ubicar o fuera de Córdoba Capital, al final`;
+  if(sin.length) $('resumen').textContent += ` · ${sin.length} fuera del radio o sin ubicar, al final`;
   pintar();
 }
 /* ---------- Pantalla ---------- */
@@ -304,7 +313,7 @@ function pintarLista(){
     const pk = `<span class="pk">${etiqueta} ${s.paquetes.join(', ')}</span>`;
     const clase = !ubicada ? 'sinub' : s.estado==='entregado' ? 'entregado' : s.estado==='fallido' ? 'fallido' : '';
     html += `<div class="stop ${clase}">
-      <div class="stopHead">Parada ${i+1}${ubicada ? '' : ' · <span class="warnTxt">' + (s.lat != null ? 'fuera de Córdoba Capital' : 'sin ubicar') + '</span>'}</div>
+      <div class="stopHead">Parada ${i+1}${ubicada ? '' : ' · <span class="warnTxt">' + (s.lat != null ? 'fuera del radio (' + distKm(referencia(), s).toFixed(1) + ' km)' : 'sin ubicar') + '</span>'}</div>
       <div>${pk}</div>
       <div class="addr">${s.dir}</div>`;
     if(ubicada){
