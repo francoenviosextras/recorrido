@@ -73,6 +73,8 @@ button.gps{background:#0f766e}
 </div>
 <div class="card hidden" id="mapCard">
   <div id="mapa"></div>
+  <button class="sec" onclick="seguirme()" id="btnSeguir">Seguirme</button>
+  <div class="summary" id="tramo"></div>
   <div id="panel" class="small">Toca una parada en el mapa para elegir a cuál ir.</div>
 </div>
 <div id="ruta"></div>
@@ -81,7 +83,7 @@ button.gps{background:#0f766e}
 <script>
 const $ = id => document.getElementById(id);
 const CENTRO = {lat:-31.4201, lng:-64.1888};   // centro de Córdoba Capital
-const CACHE_KEY = 'geoCacheCba_v3';
+const CACHE_KEY = 'geoCacheCba_v4';
 const BUSQUEDA_KM = 25;                      // al buscar direcciones se mira hasta 25 km alrededor de tu punto
 const referencia = () => miPos || CENTRO;    // tu GPS, o el centro de Córdoba si aún no lo tienes
 const radioKm = () => parseFloat($('radio').value) || 10;
@@ -148,22 +150,25 @@ function cargar(){
   $('resumen').textContent = '';
   $('cargaInfo').textContent = `Cargados: ${paquetes.length} paquetes en ${paradas.length} paradas.` + (noLeidas.length ? ` No reconocidas (${noLeidas.length}): ${noLeidas.join(' | ')}` : '');
   pintar();
+  activarGps();
 }
 function aplicarCache(s){
   const c = geoCache[norm(s.dir)];
   if(c){ s.lat = c.lat; s.lng = c.lng; }
 }
 /* ---------- GPS del teléfono ---------- */
+let vigia = null;
 function activarGps(){
+  if(vigia !== null) return;
   if(!navigator.geolocation){ $('gpsInfo').textContent = 'Este navegador no tiene GPS.'; return; }
   $('gpsInfo').textContent = 'Buscando señal GPS…';
-  navigator.geolocation.watchPosition(
+  vigia = navigator.geolocation.watchPosition(
     p => {
       miPos = {lat:p.coords.latitude, lng:p.coords.longitude, acc:p.coords.accuracy};
       $('gpsInfo').textContent = `GPS activo · precisión ±${Math.round(miPos.acc)} m` + (miPos.acc > 1000 ? ' · Poco preciso (normal en una PC): usa el teléfono o desmarca «Empezar desde mi ubicación».' : '');
       pintarGps();
     },
-    e => { $('gpsInfo').textContent = 'No se pudo obtener el GPS: ' + e.message + ' (revisa permisos de ubicación)'; },
+    e => { if(e.code === 1){ navigator.geolocation.clearWatch(vigia); vigia = null; } $('gpsInfo').textContent = 'No se pudo obtener el GPS: ' + e.message + ' (revisa permisos de ubicación)'; },
     {enableHighAccuracy:true, maximumAge:5000, timeout:15000}
   );
 }
@@ -188,18 +193,33 @@ async function buscar(params){
   if(!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
 }
+// deja solo "calle altura" (quita barrio u otros datos escritos después del número)
+const soloCalle = c => c.replace(/\s+(n[°º]|nro\.?|al)\s*(?=\d)/i,' ').replace(/^(.*?[a-záéíóúñ.]\s+\d{1,5})(?!\d)(?!\s+de\s).*$/i,'$1');
+const punto = (lat,lng) => ({lat:parseFloat(lat), lng:parseFloat(lng)});
+async function buscarGeoref(calle){
+  const p = new URLSearchParams({direccion:calle, provincia:'14', departamento:'14014', max:'5'}); // Córdoba Capital
+  const r = await fetch('https://apis.datos.gob.ar/georef/api/v2.0/direcciones?' + p);
+  if(!r.ok) throw new Error('Georef ' + r.status);
+  const x = ((await r.json()).direcciones || []).find(d => d.ubicacion && d.ubicacion.lat != null);
+  return x ? punto(x.ubicacion.lat, x.ubicacion.lon) : null;
+}
+async function buscarOsm(calle, loc){
+  const capital = loc === 'Córdoba';
+  const params = {q:`${calle}, ${loc}, Córdoba, Argentina`};
+  if(capital){ params.viewbox = '-64.32,-31.30,-64.06,-31.53'; params.bounded = 1; }
+  const x = (await buscar(params)).find(x => capital ? distKm(CENTRO, punto(x.lat, x.lon)) <= 15 : esDeLocalidad(x, loc));
+  return x ? punto(x.lat, x.lon) : null;
+}
 async function geocodificar(s){
   const key = norm(s.dir);
   if(geoCache[key]){ aplicarCache(s); return true; }
-  const {calle, loc} = separar(s.dir);
-  // 1) búsqueda por calle + ciudad; 2) si no hay resultado, texto libre
-  let bueno = (await buscar({street:calle, city:loc, state:'Córdoba', country:'Argentina'})).find(x => esDeLocalidad(x, loc));
-  if(!bueno){
-    await sleep(1100);
-    bueno = (await buscar({q:`${calle}, ${loc}, Córdoba, Argentina`})).find(x => esDeLocalidad(x, loc));
-  }
-  if(!bueno) return false;
-  geoCache[key] = {lat:parseFloat(bueno.lat), lng:parseFloat(bueno.lon)};
+  let {calle, loc} = separar(s.dir);
+  calle = soloCalle(calle);
+  let pos = null, falla = null;
+  if(loc === 'Córdoba'){ try{ pos = await buscarGeoref(calle); }catch(e){ falla = e; } }
+  if(!pos){ await sleep(1100); try{ pos = await buscarOsm(calle, loc); }catch(e){ falla = e; } }
+  if(!pos){ if(falla){ window._ultimoError = falla.message; throw falla; } return false; }
+  geoCache[key] = pos;
   localStorage.setItem(CACHE_KEY, JSON.stringify(geoCache));
   aplicarCache(s);
   return true;
@@ -211,10 +231,10 @@ async function geocodificarTodas(){
   for(let i=0; i<pend.length; i++){
     $('geoInfo').textContent = `Buscando ${i+1} de ${pend.length}…`;
     try{ (await geocodificar(pend[i])) ? ok++ : fail++; }
-    catch(e){ err++; if(err>=3) break; }
-    await sleep(1100); // Nominatim pide máximo 1 consulta por segundo
+    catch(e){ err++; if(err>=8) break; }
+    await sleep(300);
   }
-  $('geoInfo').textContent = `Ubicadas: ${ok} · No encontradas en Córdoba: ${fail}` + (err ? ` · Errores de conexión: ${err}` : '');
+  $('geoInfo').textContent = `Ubicadas: ${ok} · No encontradas en Córdoba: ${fail}` + (err ? ` · Errores de conexión: ${err} (${window._ultimoError || ''})` : '');
   pintar();
 }
 async function corregir(s){
@@ -389,8 +409,38 @@ function pintarMapa(){
   }
   pintarPanel();
 }
+let linea = null, ultimo = null, siguiendo = false;
+function seguirme(){
+  siguiendo = !siguiendo;
+  $('btnSeguir').textContent = siguiendo ? 'Dejar de seguirme' : 'Seguirme';
+  activarGps();
+  if(siguiendo && miPos && mapaL) mapaL.setView([miPos.lat, miPos.lng], 16);
+}
+async function trazar(){
+  const libre = s => s.estado==='pendiente' && dentroLimites(s.lat, s.lng);
+  const destino = sel || ordenActual.find(libre);
+  if(!mapaL || !miPos || !destino){
+    if(linea){ linea.remove(); linea = null; } ultimo = null; $('tramo').textContent = ''; return;
+  }
+  const desde = {lat:miPos.lat, lng:miPos.lng}, id = destino.lat+','+destino.lng, ahora = Date.now();
+  if(ultimo && ultimo.id===id && (ahora-ultimo.t < 8000 || distKm(ultimo.desde, desde) < 0.04)) return;
+  const pedido = ultimo = {id, desde, t:ahora};
+  let pts = [[desde.lat,desde.lng],[destino.lat,destino.lng]], texto = 'en línea recta: ' + distKm(desde,destino).toFixed(1) + ' km';
+  try{
+    const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${desde.lng},${desde.lat};${destino.lng},${destino.lat}?overview=full&geometries=geojson`);
+    const ruta = (await r.json()).routes[0];
+    pts = ruta.geometry.coordinates.map(c => [c[1],c[0]]);
+    texto = (ruta.distance/1000).toFixed(1) + ' km · ' + Math.max(1, Math.round(ruta.duration/60)) + ' min';
+  }catch(e){}
+  if(pedido !== ultimo) return;
+  if(linea) linea.remove();
+  linea = L.polyline(pts, {color:'#1f6feb', weight:5, opacity:.8}).addTo(mapaL);
+  $('tramo').textContent = `Hasta la parada ${destino.orden}: ${texto}`;
+}
 function pintarGps(){
+  trazar();
   if(!mapaL || !miPos) return;
+  if(siguiendo) mapaL.panTo([miPos.lat, miPos.lng]);
   if(!puntoGps) puntoGps = L.circleMarker([miPos.lat, miPos.lng], {radius:8, color:'#fff', weight:3, fillColor:'#1f6feb', fillOpacity:1}).addTo(mapaL);
   else puntoGps.setLatLng([miPos.lat, miPos.lng]);
 }
@@ -416,6 +466,7 @@ function restaurar(){
     paquetes = g.paquetes; paradas = g.ordenActual; ordenActual = paradas; $('input').value = g.texto;
     ['geoCard','optCard','mapCard'].forEach(id => $(id).classList.remove('hidden'));
     pintar();
+    activarGps();
   }catch(e){}
 }
 restaurar();
