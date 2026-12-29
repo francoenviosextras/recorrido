@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Ruta de entregas · Córdoba</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <style>
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,-apple-system,Roboto,sans-serif;background:#f3f4f6;color:#111;font-size:16px}
@@ -29,6 +30,12 @@ button.gps{background:#0f766e}
 .pk{display:inline-block;background:#e0ecff;color:#1f4fb4;border-radius:6px;padding:2px 7px;margin:2px;font-weight:600}
 .addr{color:#444;margin:6px 0;font-size:15px}
 .warnTxt{color:#b45309;font-weight:600;font-size:14px}
+#mapa{height:65vh;min-height:360px;border-radius:10px;z-index:0}
+.pin{display:flex;align-items:center;justify-content:center;width:28px;height:26px;border-radius:5px;border:2px solid #fff;background:#166534;color:#fff;font-weight:700;font-size:13px;box-shadow:0 1px 4px rgba(0,0,0,.4)}
+.pin.entregado{background:#9ca3af}
+.pin.fallido{background:#dc2626}
+.pin.sel{background:#fff;color:#111;border-color:#1f6feb;transform:scale(1.35)}
+#panel{padding-top:8px}
 </style>
 </head>
 <body>
@@ -48,9 +55,9 @@ button.gps{background:#0f766e}
   <p><b>2. Ubicar direcciones y tu GPS</b></p>
   <button class="gps" onclick="activarGps()">Activar mi GPS</button>
   <p class="small" id="gpsInfo">GPS apagado.</p>
-  <label>Radio alrededor de tu GPS: <b><span id="radioV">10</span> km</b></label><br>
-  <input type="range" id="radio" min="2" max="25" value="10" oninput="radioV.textContent=this.value; pintar()">
-  <p class="small">Solo se usan paradas dentro de este radio. Para Villa Allende, Saldán u otra zona cercana sube el radio (hasta 25 km).</p>
+  <label>Radio desde el centro de Córdoba: <b><span id="radioV">25</span> km</b></label><br>
+  <input type="range" id="radio" min="2" max="40" value="25" oninput="radioV.textContent=this.value; pintar()">
+  <p class="small">Las direcciones se buscan en la ciudad de Córdoba. Para otra localidad, agrégala al final: «San Martín 100, Villa Allende».</p>
   <button onclick="geocodificarTodas()">Ubicar direcciones en el mapa</button>
   <p class="small" id="geoInfo"></p>
 </div>
@@ -65,15 +72,16 @@ button.gps{background:#0f766e}
   <div class="summary" id="progreso"></div>
 </div>
 <div class="card hidden" id="mapCard">
-  <svg id="mapa" class="map" viewBox="0 0 360 300"></svg>
-  <p class="small">Mapa con las ubicaciones reales (coordenadas). Azul = tú, números = orden de parada. Verde = entregado, rojo = no entregado.</p>
+  <div id="mapa"></div>
+  <div id="panel" class="small">Toca una parada en el mapa para elegir a cuál ir.</div>
 </div>
 <div id="ruta"></div>
 </main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const CENTRO = {lat:-31.4201, lng:-64.1888};   // centro de Córdoba Capital
-const CACHE_KEY = 'geoCacheCba_v2';
+const CACHE_KEY = 'geoCacheCba_v3';
 const BUSQUEDA_KM = 25;                      // al buscar direcciones se mira hasta 25 km alrededor de tu punto
 const referencia = () => miPos || CENTRO;    // tu GPS, o el centro de Córdoba si aún no lo tienes
 const radioKm = () => parseFloat($('radio').value) || 10;
@@ -84,7 +92,7 @@ const distKm = (a,b) => {
   return 2*R*Math.asin(Math.sqrt(h));
 };
 const tieneCoords = s => s.lat!=null && s.lng!=null;
-const dentroLimites = (lat,lng) => lat!=null && lng!=null && distKm(referencia(), {lat,lng}) <= radioKm(); // dentro del radio elegido
+const dentroLimites = (lat,lng) => lat!=null && lng!=null && distKm(CENTRO, {lat,lng}) <= radioKm(); // radio desde el centro de Córdoba, no desde el GPS
 const viewbox = () => { // caja de búsqueda de Nominatim alrededor de tu punto (oeste,norte,este,sur)
   const r = referencia(), dLat = BUSQUEDA_KM/111, dLng = BUSQUEDA_KM/(111*Math.cos(r.lat*Math.PI/180));
   return `${r.lng-dLng},${r.lat+dLat},${r.lng+dLng},${r.lat-dLat}`;
@@ -152,34 +160,49 @@ function activarGps(){
   navigator.geolocation.watchPosition(
     p => {
       miPos = {lat:p.coords.latitude, lng:p.coords.longitude, acc:p.coords.accuracy};
-      $('gpsInfo').textContent = `GPS activo · precisión ±${Math.round(miPos.acc)} m`;
-      pintarMapa();
+      $('gpsInfo').textContent = `GPS activo · precisión ±${Math.round(miPos.acc)} m` + (miPos.acc > 1000 ? ' · Poco preciso (normal en una PC): usa el teléfono o desmarca «Empezar desde mi ubicación».' : '');
+      pintarGps();
     },
     e => { $('gpsInfo').textContent = 'No se pudo obtener el GPS: ' + e.message + ' (revisa permisos de ubicación)'; },
     {enableHighAccuracy:true, maximumAge:5000, timeout:15000}
   );
 }
 /* ---------- Geocodificación (OpenStreetMap Nominatim, provincia de Córdoba dentro del área de búsqueda) ---------- */
-function esCordobaProvincia(x){
-  const provincia = ((x.address || {}).state || '').toLowerCase();
-  return provincia.includes('córdoba') || provincia.includes('cordoba');
+const LOCALIDADES = ['villa allende','saldan','la calera','mendiolaza','unquillo','rio ceballos','malagueno'];
+const sinTildes = t => (t || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
+function separar(dir){
+  const partes = dir.split(',').map(p=>p.trim()).filter(Boolean);
+  const loc = partes.slice(1).find(p => LOCALIDADES.includes(sinTildes(p))) || 'Córdoba';
+  // quita piso, depto, etc., que confunden la búsqueda
+  const calle = partes[0].replace(/^calle\s+/i,'').replace(/\s+(piso|pb|dpto|depto|dto|departamento|torre|local|of\.|oficina)(?![a-záéíóúñ]).*$/i,'').trim();
+  return {calle, loc};
+}
+function esDeLocalidad(x, loc){
+  const a = x.address || {};
+  return [a.city, a.town, a.village, a.municipality]
+    .some(v => sinTildes(v).replace(/^(municipio|comuna) (de )?/,'') === sinTildes(loc));
+}
+async function buscar(params){
+  const base = 'https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=10&countrycodes=ar&';
+  const r = await fetch(base + new URLSearchParams(params), {headers:{'Accept-Language':'es'}});
+  if(!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
 }
 async function geocodificar(s){
   const key = norm(s.dir);
   if(geoCache[key]){ aplicarCache(s); return true; }
-  const q = encodeURIComponent(s.dir + ', Córdoba, Argentina');
-  const url = `https://nominatim.openstreetmap.org/search?format=json&addressdetails=1&limit=5&countrycodes=ar&bounded=1&viewbox=${viewbox()}&q=${q}`;
-  const r = await fetch(url, {headers:{'Accept-Language':'es'}});
-  const j = await r.json();
-  // Solo se acepta un resultado de la provincia de Córdoba dentro del área de búsqueda
-  const bueno = j.find(x => esCordobaProvincia(x) && distKm(referencia(), {lat:parseFloat(x.lat), lng:parseFloat(x.lon)}) <= BUSQUEDA_KM);
-  if(bueno){
-    geoCache[key] = {lat:parseFloat(bueno.lat), lng:parseFloat(bueno.lon)};
-    localStorage.setItem(CACHE_KEY, JSON.stringify(geoCache));
-    aplicarCache(s);
-    return true;
+  const {calle, loc} = separar(s.dir);
+  // 1) búsqueda por calle + ciudad; 2) si no hay resultado, texto libre
+  let bueno = (await buscar({street:calle, city:loc, state:'Córdoba', country:'Argentina'})).find(x => esDeLocalidad(x, loc));
+  if(!bueno){
+    await sleep(1100);
+    bueno = (await buscar({q:`${calle}, ${loc}, Córdoba, Argentina`})).find(x => esDeLocalidad(x, loc));
   }
-  return false;
+  if(!bueno) return false;
+  geoCache[key] = {lat:parseFloat(bueno.lat), lng:parseFloat(bueno.lon)};
+  localStorage.setItem(CACHE_KEY, JSON.stringify(geoCache));
+  aplicarCache(s);
+  return true;
 }
 async function geocodificarTodas(){
   const pend = paradas.filter(s => !tieneCoords(s));
@@ -236,7 +259,7 @@ async function calcularRuta(){
   if(sin.length && !ubic.length){ alert('Ninguna dirección está dentro del radio. Activa el GPS, revisa las direcciones o aumenta el radio.'); return; }
   if(!ubic.length){ alert('Primero ubica las direcciones (paso 2).'); return; }
   const w = $('peso').value/100;
-  const conGps = $('desdeGps').checked && miPos;
+  const conGps = $('desdeGps').checked && miPos && distKm(CENTRO, miPos) <= 40; // ignora un GPS claramente erróneo
   const nodos = conGps ? [{lat:miPos.lat, lng:miPos.lng}, ...ubic] : ubic;
   const offset = conGps ? 1 : 0;
   const n = nodos.length;
@@ -301,6 +324,7 @@ async function calcularRuta(){
 function pintar(){
   pintarLista();
   pintarMapa();
+  guardar();
   const total = ordenActual.length;
   const entregados = ordenActual.filter(s=>s.estado==='entregado').length;
   $('progreso').textContent = total ? `Entregadas: ${entregados} de ${total} paradas` : '';
@@ -313,7 +337,7 @@ function pintarLista(){
     const pk = `<span class="pk">${etiqueta} ${s.paquetes.join(', ')}</span>`;
     const clase = !ubicada ? 'sinub' : s.estado==='entregado' ? 'entregado' : s.estado==='fallido' ? 'fallido' : '';
     html += `<div class="stop ${clase}">
-      <div class="stopHead">Parada ${i+1}${ubicada ? '' : ' · <span class="warnTxt">' + (s.lat != null ? 'fuera del radio (' + distKm(referencia(), s).toFixed(1) + ' km)' : 'sin ubicar') + '</span>'}</div>
+      <div class="stopHead">Parada ${i+1}${ubicada ? '' : ' · <span class="warnTxt">' + (s.lat != null ? 'fuera del radio (' + distKm(CENTRO, s).toFixed(1) + ' km)' : 'sin ubicar') + '</span>'}</div>
       <div>${pk}</div>
       <div class="addr">${s.dir}</div>`;
     if(ubicada){
@@ -329,6 +353,8 @@ function pintarLista(){
 }
 function marcar(i,estado){
   ordenActual[i].estado = estado;
+  const libre = s => s.estado==='pendiente' && dentroLimites(s.lat, s.lng);
+  sel = ordenActual.slice(i+1).find(libre) || ordenActual.find(libre) || null;
   pintar();
 }
 function corregirI(i){ corregir(ordenActual[i]); }
@@ -336,36 +362,63 @@ function navegar(i){
   const s = ordenActual[i];
   window.open(`https://www.google.com/maps/dir/?api=1&destination=${s.lat},${s.lng}&travelmode=driving`, '_blank');
 }
+let mapaL = null, capa = null, puntoGps = null, sel = null, encuadre = '';
+const esc = t => t.replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function pintarMapa(){
-  const svg = $('mapa');
-  const ubic = ordenActual.filter(s => dentroLimites(s.lat, s.lng));
-  const pts = ubic.map(s => ({lat:s.lat, lng:s.lng, n:s.orden, s}));
-  if(miPos) pts.unshift({lat:miPos.lat, lng:miPos.lng, origen:true});
-  if(!pts.length){
-    svg.innerHTML = '<text x="180" y="150" text-anchor="middle" fill="#666" font-size="14">Ubica las direcciones para ver el mapa</text>';
-    return;
+  if(!window.L){ $('panel').textContent = 'No se pudo cargar el mapa. Revisa la conexión y recarga.'; return; }
+  if($('mapCard').classList.contains('hidden')) return;
+  if(!mapaL){
+    mapaL = L.map('mapa').setView([CENTRO.lat, CENTRO.lng], 13);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap'}).addTo(mapaL);
+    capa = L.layerGroup().addTo(mapaL);
   }
-  const k = Math.cos(CENTRO.lat*Math.PI/180);
-  const xs = pts.map(p=>p.lng*k), ys = pts.map(p=>-p.lat);
-  const minX=Math.min(...xs), maxX=Math.max(...xs), minY=Math.min(...ys), maxY=Math.max(...ys);
-  const W=360, H=300, pad=28;
-  const rx = (maxX-minX) || 0.002, ry = (maxY-minY) || 0.002;
-  const sc = Math.min((W-2*pad)/rx, (H-2*pad)/ry);
-  const offX = (W-rx*sc)/2, offY = (H-ry*sc)/2;
-  pts.forEach(p=>{ p.x = offX + (p.lng*k-minX)*sc; p.y = offY + (-p.lat-minY)*sc; });
-  let g = `<rect width="${W}" height="${H}" fill="#eef2f7"/>`;
-  g += `<polyline fill="none" stroke="#1f6feb" stroke-width="2" stroke-dasharray="4 3" points="${pts.map(p=>p.x.toFixed(1)+','+p.y.toFixed(1)).join(' ')}"/>`;
-  pts.forEach(p=>{
-    if(p.origen){
-      g += `<circle cx="${p.x}" cy="${p.y}" r="8" fill="#fff" stroke="#1f6feb" stroke-width="4"/>`;
-    } else {
-      const col = p.s.estado==='entregado' ? '#16a34a' : p.s.estado==='fallido' ? '#dc2626' : '#1f6feb';
-      g += `<circle cx="${p.x}" cy="${p.y}" r="11" fill="${col}"/>
-            <text x="${p.x}" y="${p.y+4}" text-anchor="middle" fill="#fff" font-size="11" font-weight="700">${p.n}</text>`;
-    }
+  mapaL.invalidateSize();
+  capa.clearLayers();
+  const ubic = ordenActual.filter(s => dentroLimites(s.lat, s.lng));
+  if(!ubic.includes(sel)) sel = null;
+  ubic.forEach(s => {
+    const clase = ['pin', s.estado, s===sel ? 'sel' : ''].join(' ');
+    L.marker([s.lat, s.lng], {icon:L.divIcon({className:'', html:`<div class="${clase}">${s.orden}</div>`, iconSize:[28,26]}), zIndexOffset: s===sel ? 1000 : 0})
+      .on('click', () => elegir(s)).addTo(capa);
   });
-  svg.innerHTML = g;
+  pintarGps();
+  const firma = ubic.map(s => s.lat+','+s.lng).sort().join(';');
+  if(ubic.length && firma !== encuadre){
+    encuadre = firma;
+    mapaL.fitBounds(ubic.map(s => [s.lat, s.lng]), {padding:[30,30], maxZoom:16});
+  }
+  pintarPanel();
 }
+function pintarGps(){
+  if(!mapaL || !miPos) return;
+  if(!puntoGps) puntoGps = L.circleMarker([miPos.lat, miPos.lng], {radius:8, color:'#fff', weight:3, fillColor:'#1f6feb', fillOpacity:1}).addTo(mapaL);
+  else puntoGps.setLatLng([miPos.lat, miPos.lng]);
+}
+function elegir(s){ sel = s; pintarMapa(); }
+function pintarPanel(){
+  if(!sel){ $('panel').textContent = 'Toca una parada en el mapa para elegir a cuál ir.'; return; }
+  const i = ordenActual.indexOf(sel);
+  $('panel').innerHTML = `<div class="stopHead">Parada ${sel.orden} · Paquete ${sel.paquetes.join(', ')}</div>
+    <div class="addr">${esc(sel.dir)}</div>
+    <button onclick="navegar(${i})">Ir a esta parada</button>
+    <button class="ok" onclick="marcar(${i},'entregado')">Entregado</button>
+    <button class="bad" onclick="marcar(${i},'fallido')">No entregado</button>`;
+}
+/* ---------- Guardar el avance (por si el teléfono recarga la página) ---------- */
+const SESION = 'rutaSesion_v1';
+function guardar(){
+  try{ localStorage.setItem(SESION, JSON.stringify({paquetes, ordenActual, texto:$('input').value})); }catch(e){}
+}
+function restaurar(){
+  try{
+    const g = JSON.parse(localStorage.getItem(SESION));
+    if(!g || !g.ordenActual.length) return;
+    paquetes = g.paquetes; paradas = g.ordenActual; ordenActual = paradas; $('input').value = g.texto;
+    ['geoCard','optCard','mapCard'].forEach(id => $(id).classList.remove('hidden'));
+    pintar();
+  }catch(e){}
+}
+restaurar();
 </script>
 </body>
 </html>
