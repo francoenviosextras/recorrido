@@ -67,6 +67,9 @@ button.gps{background:#0f766e}
   <label>Peso tiempo: <span id="pesoV">0</span>% (0 = solo kilómetros, 100 = solo tiempo)</label><br>
   <input type="range" id="peso" min="0" max="100" value="0" oninput="pesoV.textContent=this.value">
   <br>
+  <label>Cruzo a pie hasta: <b><span id="pieV">100</span> m</b> (0 = desactivado)</label><br>
+  <input type="range" id="pie" min="0" max="200" step="10" value="100" oninput="pieV.textContent=this.value">
+  <br>
   <button onclick="calcularRuta()">Calcular ruta</button>
   <div class="summary" id="resumen"></div>
   <div class="summary" id="progreso"></div>
@@ -272,15 +275,45 @@ async function matriz(nodos){
     return matrizEstimada(nodos);
   }
 }
+/* ---------- Paradas a pie: un solo estacionamiento para varias entregas cercanas ---------- */
+const metrosPie = () => parseFloat($('pie').value) || 0;
+function calleAltura(dir){
+  const m = dir.split(',')[0].toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+    .replace(/^(calle|avenida|av\.?|boulevard|bv\.?)\s+/,'').match(/^(.*?[a-z.])\s+(\d{1,5})(?!\d)(?!\s+de\s)/);
+  return m ? {calle:m[1].trim(), n:+m[2]} : null;
+}
+function vecinas(a,b){
+  const lim = metrosPie(); if(!lim) return false;
+  const d = distKm(a,b)*1000, x = calleAltura(a.dir), y = calleAltura(b.dir);
+  return d <= lim || (!!x && !!y && x.calle===y.calle && Math.abs(x.n-y.n) <= 100 && d <= 250);
+}
+function agrupar(lista){
+  const grupos = [];
+  for(const s of lista){
+    const g = grupos.find(g => g.every(o => vecinas(o,s)));
+    g ? g.push(s) : grupos.push([s]);
+  }
+  grupos.forEach(g => g.sort((a,b) => (calleAltura(a.dir)?.n || 0) - (calleAltura(b.dir)?.n || 0)));
+  return grupos;
+}
+const notaPie = s => {
+  const otras = s.grupo == null ? [] : ordenActual.filter(o => o!==s && o.grupo===s.grupo);
+  return otras.length ? `<div class="warnTxt">🚶 Sin mover el vehículo: junto con parada ${otras.map(o=>o.orden).join(', ')}</div>` : '';
+};
 /* ---------- Optimización: vecino más cercano + 2-opt ---------- */
 async function calcularRuta(){
-  const ubic = paradas.filter(s => dentroLimites(s.lat, s.lng));
-  const sin  = paradas.filter(s => !dentroLimites(s.lat, s.lng));
+  const hechas = ordenActual.filter(s => s.estado!=='pendiente');
+  const ubic = paradas.filter(s => s.estado==='pendiente' && dentroLimites(s.lat, s.lng));
+  const sin  = paradas.filter(s => s.estado==='pendiente' && !dentroLimites(s.lat, s.lng));
   if(sin.length && !ubic.length){ alert('Ninguna dirección está dentro del radio. Activa el GPS, revisa las direcciones o aumenta el radio.'); return; }
   if(!ubic.length){ alert('Primero ubica las direcciones (paso 2).'); return; }
   const w = $('peso').value/100;
   const conGps = $('desdeGps').checked && miPos && distKm(CENTRO, miPos) <= 40; // ignora un GPS claramente erróneo
-  const nodos = conGps ? [{lat:miPos.lat, lng:miPos.lng}, ...ubic] : ubic;
+  const grupos = agrupar(ubic);
+  paradas.forEach(s => s.grupo = null);
+  grupos.forEach((g,i) => g.forEach(s => s.grupo = i));
+  const reps = grupos.map(g => g[0]);
+  const nodos = conGps ? [{lat:miPos.lat, lng:miPos.lng}, ...reps] : reps;
   const offset = conGps ? 1 : 0;
   const n = nodos.length;
   $('resumen').textContent = 'Calculando ruta…';
@@ -330,12 +363,13 @@ async function calcularRuta(){
   // Totales reales de la ruta
   let km=0, min=0;
   for(let i=0;i<ruta.length-1;i++){ km+=M.km[ruta[i]][ruta[i+1]]; min+=M.min[ruta[i]][ruta[i+1]]; }
-  const ordenUbic = ruta.filter(i => i>=offset).map(i => nodos[i]);
-  ordenActual = [...ordenUbic, ...sin];
+  const ordenUbic = ruta.filter(i => i>=offset).flatMap(i => grupos[i-offset]);
+  ordenActual = [...hechas, ...ordenUbic, ...sin];
+  sel = ordenUbic[0] || null;
   ordenActual.forEach((s,i)=> s.orden = i+1);
   const h = Math.floor(min/60), m = Math.round(min%60);
   $('resumen').textContent =
-    `Total: ${paquetes.length} paquetes · ${paradas.length} paradas · ${km.toFixed(1)} km · ${h} h ${m} min` +
+    `Pendiente: ${ubic.length} paradas en ${grupos.length} detenciones del vehículo · ${km.toFixed(1)} km · ${h} h ${m} min` +
     (M.real ? ' (distancias por calles)' : ' (estimado en línea recta, sin conexión)');
   if(sin.length) $('resumen').textContent += ` · ${sin.length} fuera del radio o sin ubicar, al final`;
   pintar();
@@ -359,7 +393,7 @@ function pintarLista(){
     html += `<div class="stop ${clase}">
       <div class="stopHead">Parada ${i+1}${ubicada ? '' : ' · <span class="warnTxt">' + (s.lat != null ? 'fuera del radio (' + distKm(CENTRO, s).toFixed(1) + ' km)' : 'sin ubicar') + '</span>'}</div>
       <div>${pk}</div>
-      <div class="addr">${s.dir}</div>`;
+      <div class="addr">${s.dir}</div>${notaPie(s)}`;
     if(ubicada){
       html += `<button class="ok" onclick="marcar(${i},'entregado')">Entregado</button>
       <button class="bad" onclick="marcar(${i},'fallido')">No entregado</button>
@@ -426,7 +460,9 @@ async function trazar(){
   if(ultimo && ultimo.id===id && (ahora-ultimo.t < 8000 || distKm(ultimo.desde, desde) < 0.04)) return;
   const pedido = ultimo = {id, desde, t:ahora};
   let pts = [[desde.lat,desde.lng],[destino.lat,destino.lng]], texto = 'en línea recta: ' + distKm(desde,destino).toFixed(1) + ' km';
-  try{
+  const aPie = distKm(desde,destino)*1000 <= metrosPie();
+  if(aPie) texto = 'a pie, ' + Math.round(distKm(desde,destino)*1000) + ' m';
+  else try{
     const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${desde.lng},${desde.lat};${destino.lng},${destino.lat}?overview=full&geometries=geojson`);
     const ruta = (await r.json()).routes[0];
     pts = ruta.geometry.coordinates.map(c => [c[1],c[0]]);
@@ -434,7 +470,7 @@ async function trazar(){
   }catch(e){}
   if(pedido !== ultimo) return;
   if(linea) linea.remove();
-  linea = L.polyline(pts, {color:'#1f6feb', weight:5, opacity:.8}).addTo(mapaL);
+  linea = L.polyline(pts, {color:'#1f6feb', weight:5, opacity:.8, dashArray: aPie ? '4 8' : null}).addTo(mapaL);
   $('tramo').textContent = `Hasta la parada ${destino.orden}: ${texto}`;
 }
 function pintarGps(){
@@ -449,7 +485,7 @@ function pintarPanel(){
   if(!sel){ $('panel').textContent = 'Toca una parada en el mapa para elegir a cuál ir.'; return; }
   const i = ordenActual.indexOf(sel);
   $('panel').innerHTML = `<div class="stopHead">Parada ${sel.orden} · Paquete ${sel.paquetes.join(', ')}</div>
-    <div class="addr">${esc(sel.dir)}</div>
+    <div class="addr">${esc(sel.dir)}</div>${notaPie(sel)}
     <button onclick="navegar(${i})">Ir a esta parada</button>
     <button class="ok" onclick="marcar(${i},'entregado')">Entregado</button>
     <button class="bad" onclick="marcar(${i},'fallido')">No entregado</button>`;
