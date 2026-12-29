@@ -70,6 +70,7 @@ button.gps{background:#0f766e}
   <label>Cruzo a pie hasta: <b><span id="pieV">100</span> m</b> (0 = desactivado)</label><br>
   <input type="range" id="pie" min="0" max="200" step="10" value="100" oninput="pieV.textContent=this.value">
   <br>
+  <label><input type="checkbox" id="cercania" checked> Ordenar por cercanía en el mapa (sin marcar: según sentido de las calles)</label><br>
   <button onclick="calcularRuta()">Calcular ruta</button>
   <div class="summary" id="resumen"></div>
   <div class="summary" id="progreso"></div>
@@ -308,17 +309,22 @@ async function calcularRuta(){
   if(sin.length && !ubic.length){ alert('Ninguna dirección está dentro del radio. Activa el GPS, revisa las direcciones o aumenta el radio.'); return; }
   if(!ubic.length){ alert('Primero ubica las direcciones (paso 2).'); return; }
   const w = $('peso').value/100;
-  const conGps = $('desdeGps').checked && miPos && distKm(CENTRO, miPos) <= 40; // ignora un GPS claramente erróneo
+  // punto de partida: GPS preciso; si no, la última parada ya atendida
+  const gpsBueno = $('desdeGps').checked && miPos && miPos.acc <= 200 && distKm(CENTRO, miPos) <= 40;
+  const ultima = hechas.reduce((a,b) => !a || (b.hora||0) > (a.hora||0) ? b : a, null);
+  const inicio = gpsBueno ? miPos : ultima;
+  const conGps = !!inicio;
   const grupos = agrupar(ubic);
   paradas.forEach(s => s.grupo = null);
   grupos.forEach((g,i) => g.forEach(s => s.grupo = i));
   const reps = grupos.map(g => g[0]);
-  const nodos = conGps ? [{lat:miPos.lat, lng:miPos.lng}, ...reps] : reps;
+  const nodos = conGps ? [{lat:inicio.lat, lng:inicio.lng}, ...reps] : reps;
   const offset = conGps ? 1 : 0;
   const n = nodos.length;
   $('resumen').textContent = 'Calculando ruta…';
   const M = await matriz(nodos);
-  const c = (i,j) => w*M.min[i][j] + (1-w)*M.km[i][j]*3;
+  const O = $('cercania').checked ? matrizEstimada(nodos) : M;   // matriz usada solo para decidir el orden
+  const c = (i,j) => w*O.min[i][j] + (1-w)*O.km[i][j]*3;
   const costeRuta = r => { let t=0; for(let i=0;i<r.length-1;i++) t+=c(r[i],r[i+1]); return t; };
   // Mejora una ruta con 2-opt y reubicación de segmentos (Or-opt) hasta que no haya mejoras
   const mejorar = r0 => {
@@ -359,6 +365,14 @@ async function calcularRuta(){
     const r = mejorar(vecino(s));
     const cc = costeRuta(r);
     if(cc < mejorCoste){ mejorCoste = cc; ruta = r; }
+  }
+  // Segunda búsqueda: reordena tramos al azar y conserva solo las mejoras
+  const fin = Date.now() + 700;
+  while(n >= 8 && Date.now() < fin){
+    const [a,b,d] = [0,0,0].map(() => 1 + Math.floor(Math.random()*(n-1))).sort((x,y)=>x-y);
+    const r = mejorar([...ruta.slice(0,a), ...ruta.slice(b,d), ...ruta.slice(a,b), ...ruta.slice(d)]);
+    const cc = costeRuta(r);
+    if(cc < mejorCoste-1e-9){ mejorCoste = cc; ruta = r; }
   }
   // Totales reales de la ruta
   let km=0, min=0;
@@ -407,6 +421,7 @@ function pintarLista(){
 }
 function marcar(i,estado){
   ordenActual[i].estado = estado;
+  ordenActual[i].hora = Date.now();
   const libre = s => s.estado==='pendiente' && dentroLimites(s.lat, s.lng);
   sel = ordenActual.slice(i+1).find(libre) || ordenActual.find(libre) || null;
   pintar();
