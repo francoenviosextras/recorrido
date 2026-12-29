@@ -51,6 +51,10 @@ button.gps{background:#0f766e}
     <button onclick="cargar()">Cargar paquetes</button>
     <button class="sec" onclick="ejemplo()">Usar ejemplo</button>
     <p class="small" id="cargaInfo"></p>
+    <details><summary>Mis correcciones de calles</summary>
+      <p class="small">Una por línea: como viene = como se debe buscar. Se aplican solas al cargar.</p>
+      <textarea id="corr" oninput="guardarCorr()"></textarea>
+    </details>
   </div>
 </div>
 <div class="card hidden" id="geoCard">
@@ -81,6 +85,7 @@ button.gps{background:#0f766e}
   <div id="mapa"></div>
   <button class="sec" onclick="seguirme()" id="btnSeguir">Seguirme</button>
   <div class="summary" id="tramo"></div>
+  <div id="barrio"></div>
   <div id="panel" class="small">Toca una parada en el mapa para elegir a cuál ir.</div>
 </div>
 <div id="ruta"></div>
@@ -128,19 +133,52 @@ function ejemplo(){
 7 - Obispo Trejo 200`;
   cargar();
 }
+/* ---------- Correcciones de nombres de calles ---------- */
+const CORR_KEY = 'correccionesCba_v1';
+const claveCalle = c => sinTildes(c).replace(/\./g,'').replace(/\s+/g,' ');
+const partir = d => d.match(/^(.*?[^\d\s])(\s+\d{1,5}(?!\d).*)$/);
+// incluidas para todos los dispositivos: [como viene, como se busca]
+const CORR_BASE = [
+  ['Bv Illia','Bv. Arturo Illia'], ['Illia','Bv. Arturo Illia'],
+  ['Av Poeta Leopoldo Lugones','Av. Leopoldo Lugones'], ['Poeta Leopoldo Lugones','Av. Leopoldo Lugones'],
+  ['Av Poeta Lugones','Av. Leopoldo Lugones'], ['Poeta Lugones','Av. Leopoldo Lugones'],
+  ['Leopoldo Lugones','Av. Leopoldo Lugones'], ['Mariano Balcarce','Balcarce']
+];
+const leerCorr = () => CORR_BASE.concat($('corr').value.split('\n').map(l => l.split('=').map(x=>x.trim())).filter(p => p[0] && p[1]));
+function corregirNombre(dir){
+  const m = partir(dir); if(!m) return dir;
+  const c = leerCorr().reverse().find(p => claveCalle(p[0]) === claveCalle(m[1]));
+  return c ? c[1] + m[2] : dir;
+}
+function guardarCorr(){ try{ localStorage.setItem(CORR_KEY, $('corr').value); }catch(e){} }
+function aprender(antes, despues){
+  const a = partir(antes), b = partir(despues);
+  if(!a || !b || claveCalle(a[1]) === claveCalle(b[1])) return;
+  $('corr').value = ($('corr').value.trim() + '\n' + a[1] + ' = ' + b[1]).trim();
+  guardarCorr();
+}
+// otras formas de escribir la misma calle, por si la primera no se encuentra
+function variantes(calle){
+  const larga = calle.replace(/\bbv\b\.?/i,'Bulevar').replace(/\bav\b\.?/i,'Avenida').replace(/\bgral\b\.?/i,'General')
+    .replace(/\bpje\b\.?/i,'Pasaje').replace(/\bpte\b\.?/i,'Presidente').replace(/\bdr\b\.?/i,'Doctor').replace(/\bing\b\.?/i,'Ingeniero');
+  const corta = larga.replace(/^(avenida|bulevar|boulevard|pasaje)\s+/i,'').replace(/^(general|presidente|doctor|ingeniero)\s+/i,'');
+  return [...new Set([calle, larga, corta])];
+}
 function cargar(){
   const lineas = $('input').value.replace(/\r/g,'\n').split(/\n+/).map(l=>l.replace(/\u00a0/g,' ').trim()).filter(Boolean);
   paquetes = [];
   const noLeidas = [];
   for(const l of lineas){
     const m = l.match(/^(\d+)\s*(?:[-‐‑–—:.)]\s*|\s+)(.+)$/);
-    if(m) paquetes.push({num:parseInt(m[1]), dir:m[2].trim()});
+    if(m) paquetes.push({num:parseInt(m[1]), dir:corregirNombre(m[2].trim())});
     else noLeidas.push(l);
   }
   window._noLeidas = noLeidas;
   if(!paquetes.length){ alert('No encontré paquetes. Usa el formato: número - dirección'); return; }
   const mapa = new Map();
   for(const p of paquetes){
+    const co = p.dir.match(/^(.*?)[\s,@]+(-3\d\.\d+)\s*,\s*(-6\d\.\d+)\s*$/);
+    if(co){ p.dir = co[1]; puntos[norm(p.dir)] = {lat:+co[2], lng:+co[3]}; try{ localStorage.setItem(PUNTOS_KEY, JSON.stringify(puntos)); }catch(e){} }
     const key = norm(p.dir);
     if(!mapa.has(key)) mapa.set(key, {dir:p.dir, lat:null, lng:null, paquetes:[], estado:'pendiente'});
     mapa.get(key).paquetes.push(p.num);
@@ -158,8 +196,43 @@ function cargar(){
   pintar();
   activarGps();
 }
+/* ---------- Puntos marcados a mano (manzana y lote) ---------- */
+const PUNTOS_KEY = 'puntosManualesCba_v1';
+let puntos = {}, marcando = null;
+try{ puntos = JSON.parse(localStorage.getItem(PUNTOS_KEY) || '{}'); }catch(e){}
+const esManzana = d => /\b(manzana|mza?|lote|lte?)\b\.?\s*[0-9a-z]{1,4}\b/i.test(d);
+// sin punto propio, una manzana/lote queda en la ubicación aproximada de su barrio
+const esAprox = s => esManzana(s.dir) && !puntos[norm(s.dir)];
+const nombreBarrio = d => d.replace(/\b(manzana|mza?|lote|lte?|casa|cs)\b\.?\s*[0-9a-z]{1,4}\b/gi,' ')
+  .replace(/\b(barrio|b°|bº|bo\.)/gi,' ').replace(/[,\-]+/g,' ').replace(/\s+/g,' ').trim();
+const numeroDe = (d, re) => parseInt((d.match(re) || [])[1]) || 0;
+const porManzana = (a,b) => numeroDe(a.dir,/\b(?:manzana|mza?)\b\.?\s*(\d+)/i) - numeroDe(b.dir,/\b(?:manzana|mza?)\b\.?\s*(\d+)/i)
+  || numeroDe(a.dir,/\b(?:lote|lte?|casa|cs)\b\.?\s*(\d+)/i) - numeroDe(b.dir,/\b(?:lote|lte?|casa|cs)\b\.?\s*(\d+)/i);
+function avisoBarrio(){
+  const caja = $('barrio');
+  const cerca = !miPos || miPos.acc > 200 ? [] : ordenActual.filter(s =>
+    s.estado==='pendiente' && esManzana(s.dir) && tieneCoords(s) && distKm(miPos, s) <= 0.7).sort(porManzana);
+  caja.innerHTML = cerca.length ? '<div class="warnTxt">Estás en la zona. Entregas por manzana y lote:</div>' +
+    cerca.map(s => `<button class="sec" onclick="elegir(ordenActual[${ordenActual.indexOf(s)}])">${s.paquetes.join(', ')} - ${esc(s.dir)}</button>`).join('') : '';
+}
+function fijarPunto(s, lat, lng){
+  s.lat = lat; s.lng = lng;
+  puntos[norm(s.dir)] = {lat, lng};
+  try{ localStorage.setItem(PUNTOS_KEY, JSON.stringify(puntos)); }catch(e){}
+  marcando = null; sel = s;
+  pintar();
+}
+function marcarEnMapa(s){
+  marcando = s;
+  $('tramo').textContent = 'Toca en el mapa el lugar exacto de: ' + s.dir;
+  $('mapa').scrollIntoView({behavior:'smooth'});
+}
+function estoyAqui(s){
+  if(!miPos || miPos.acc > 50){ activarGps(); alert('Espera a que el GPS tenga buena precisión y vuelve a tocar.'); return; }
+  fijarPunto(s, miPos.lat, miPos.lng);
+}
 function aplicarCache(s){
-  const c = geoCache[norm(s.dir)];
+  const c = puntos[norm(s.dir)] || geoCache[norm(s.dir)];
   if(c){ s.lat = c.lat; s.lng = c.lng; }
 }
 /* ---------- GPS del teléfono ---------- */
@@ -218,12 +291,22 @@ async function buscarOsm(calle, loc){
 }
 async function geocodificar(s){
   const key = norm(s.dir);
-  if(geoCache[key]){ aplicarCache(s); return true; }
+  if(puntos[key] || geoCache[key]){ aplicarCache(s); return true; }
+  if(esManzana(s.dir)){ // los buscadores no conocen manzana y lote: se ubica el barrio
+    const barrio = nombreBarrio(s.dir);
+    const pos = barrio ? await buscarOsm(barrio, 'Córdoba') : null;
+    if(!pos) return false;
+    geoCache[key] = pos; localStorage.setItem(CACHE_KEY, JSON.stringify(geoCache)); aplicarCache(s);
+    return true;
+  }
   let {calle, loc} = separar(s.dir);
   calle = soloCalle(calle);
   let pos = null, falla = null;
-  if(loc === 'Córdoba'){ try{ pos = await buscarGeoref(calle); }catch(e){ falla = e; } }
-  if(!pos){ await sleep(1100); try{ pos = await buscarOsm(calle, loc); }catch(e){ falla = e; } }
+  for(const v of variantes(calle)){
+    if(loc === 'Córdoba'){ try{ pos = await buscarGeoref(v); }catch(e){ falla = e; } }
+    if(!pos){ await sleep(1100); try{ pos = await buscarOsm(v, loc); }catch(e){ falla = e; } }
+    if(pos) break;
+  }
   if(!pos){ if(falla){ window._ultimoError = falla.message; throw falla; } return false; }
   geoCache[key] = pos;
   localStorage.setItem(CACHE_KEY, JSON.stringify(geoCache));
@@ -246,9 +329,10 @@ async function geocodificarTodas(){
 async function corregir(s){
   const nuevo = prompt('Corrige la dirección (calle y altura):', s.dir);
   if(!nuevo) return;
+  const antes = s.dir;
   s.dir = nuevo.trim();
   s.lat = null; s.lng = null;
-  try{ await geocodificar(s); }catch(e){ alert('Sin conexión: intenta de nuevo.'); }
+  try{ if(await geocodificar(s)) aprender(antes, s.dir); else alert('Todavía no se encuentra. Revisa cómo figura en Google Maps.'); }catch(e){ alert('Sin conexión: intenta de nuevo.'); }
   pintar();
 }
 /* ---------- Distancias reales (OSRM) con respaldo en línea recta ---------- */
@@ -281,12 +365,13 @@ async function matriz(nodos){
 /* ---------- Paradas a pie: un solo estacionamiento para varias entregas cercanas ---------- */
 const metrosPie = () => parseFloat($('pie').value) || 0;
 function calleAltura(dir){
+  if(esManzana(dir)) return null;
   const m = dir.split(',')[0].toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'')
     .replace(/^(calle|avenida|av\.?|boulevard|bv\.?)\s+/,'').match(/^(.*?[a-z.])\s+(\d{1,5})(?!\d)(?!\s+de\s)/);
   return m ? {calle:m[1].trim(), n:+m[2]} : null;
 }
 function vecinas(a,b){
-  const lim = metrosPie(); if(!lim) return false;
+  const lim = metrosPie(); if(!lim || esAprox(a) || esAprox(b)) return false;
   const d = distKm(a,b)*1000, x = calleAltura(a.dir), y = calleAltura(b.dir);
   return d <= lim || (!!x && !!y && x.calle===y.calle && Math.abs(x.n-y.n) <= 100 && d <= 250);
 }
@@ -392,6 +477,11 @@ async function calcularRuta(){
   let km=0, min=0;
   for(let i=0;i<ruta.length-1;i++){ km+=M.km[ruta[i]][ruta[i+1]]; min+=M.min[ruta[i]][ruta[i+1]]; }
   const ordenUbic = ruta.filter(i => i>=offset).flatMap(i => grupos[i-offset]);
+  // dentro de un mismo barrio, ordenar por manzana y lote
+  for(let i=0, j; i<ordenUbic.length; i=j){
+    for(j=i+1; j<ordenUbic.length && esAprox(ordenUbic[i]) && esAprox(ordenUbic[j]) && distKm(ordenUbic[i], ordenUbic[j]) < 0.01; j++);
+    ordenUbic.splice(i, j-i, ...ordenUbic.slice(i,j).sort(porManzana));
+  }
   ordenActual = [...hechas, ...ordenUbic, ...sin];
   sel = ordenUbic[0] || null;
   ordenActual.forEach((s,i)=> s.orden = i+1);
@@ -418,13 +508,17 @@ function pintarLista(){
     const clase = !ubicada ? 'sinub' : s.estado==='entregado' ? 'entregado' : s.estado==='fallido' ? 'fallido' : '';
     html += `<div class="stop ${clase}">
       <div class="fila"><span class="num">${i+1}</span><span class="stopHead">${s.paquetes.join(', ')} - ${esc(s.dir)}</span></div>
+      ${ubicada && esAprox(s) ? '<div class="warnTxt">Ubicación aproximada (barrio)</div>' : ''}
       ${ubicada ? '' : '<div class="warnTxt">' + (s.lat != null ? 'Fuera del radio' : 'Sin ubicar') + '</div>'}${notaPie(s)}`;
     if(ubicada){
       html += `<button class="ok" onclick="marcar(${i},'entregado')">Entregado</button>
       <button class="bad" onclick="marcar(${i},'fallido')">No entregado</button>
       <button class="sec" onclick="navegar(${i})">Navegar</button>`;
     } else {
-      html += `<button class="sec" onclick="corregirI(${i})">Corregir dirección</button>`;
+      html += `<button class="sec" onclick="corregirI(${i})">Corregir dirección</button>
+      <button class="sec" onclick="verEnMaps(${i})">Ver en Google Maps</button>
+      <button onclick="marcarEnMapa(ordenActual[${i}])">Marcar en el mapa</button>
+      <button class="gps" onclick="estoyAqui(ordenActual[${i}])">Estoy en el lugar</button>`;
     }
     html += `</div>`;
   });
@@ -433,10 +527,16 @@ function pintarLista(){
 function marcar(i,estado){
   ordenActual[i].estado = estado;
   ordenActual[i].hora = Date.now();
+  const hecha = ordenActual[i];
+  if(estado==='entregado' && esAprox(hecha) && miPos && miPos.acc <= 40){
+    hecha.lat = miPos.lat; hecha.lng = miPos.lng; puntos[norm(hecha.dir)] = {lat:miPos.lat, lng:miPos.lng};
+    try{ localStorage.setItem(PUNTOS_KEY, JSON.stringify(puntos)); }catch(e){}
+  }
   const libre = s => s.estado==='pendiente' && dentroLimites(s.lat, s.lng);
   sel = ordenActual.slice(i+1).find(libre) || ordenActual.find(libre) || null;
   pintar();
 }
+function verEnMaps(i){ window.open('https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(ordenActual[i].dir + ', Córdoba, Argentina'), '_blank'); }
 function corregirI(i){ corregir(ordenActual[i]); }
 function navegar(i){
   const s = ordenActual[i];
@@ -451,6 +551,7 @@ function pintarMapa(){
     mapaL = L.map('mapa').setView([CENTRO.lat, CENTRO.lng], 13);
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap'}).addTo(mapaL);
     capa = L.layerGroup().addTo(mapaL);
+    mapaL.on('click', e => { if(marcando) fijarPunto(marcando, e.latlng.lat, e.latlng.lng); });
   }
   mapaL.invalidateSize();
   capa.clearLayers();
@@ -477,6 +578,7 @@ function seguirme(){
   if(siguiendo && miPos && mapaL) mapaL.setView([miPos.lat, miPos.lng], 16);
 }
 async function trazar(){
+  if(marcando) return;
   const libre = s => s.estado==='pendiente' && dentroLimites(s.lat, s.lng);
   const destino = sel || ordenActual.find(libre);
   if(!mapaL || !miPos || !destino){
@@ -504,6 +606,7 @@ async function trazar(){
   $('tramo').textContent = `Hasta la parada ${destino.orden}: ${texto}`;
 }
 function pintarGps(){
+  avisoBarrio();
   trazar();
   if(!mapaL || !miPos) return;
   if(siguiendo) mapaL.panTo([miPos.lat, miPos.lng]);
@@ -517,7 +620,8 @@ function pintarPanel(){
   $('panel').innerHTML = `<div class="fila"><span class="num">${sel.orden}</span><span class="stopHead">${sel.paquetes.join(', ')} - ${esc(sel.dir)}</span></div>${notaPie(sel)}
     <button onclick="navegar(${i})">Ir a esta parada</button>
     <button class="ok" onclick="marcar(${i},'entregado')">Entregado</button>
-    <button class="bad" onclick="marcar(${i},'fallido')">No entregado</button>`;
+    <button class="bad" onclick="marcar(${i},'fallido')">No entregado</button>
+    <button class="sec" onclick="marcarEnMapa(ordenActual[${i}])">Mover punto</button>`;
 }
 /* ---------- Guardar el avance (por si el teléfono recarga la página) ---------- */
 const SESION = 'rutaSesion_v1';
@@ -534,6 +638,7 @@ function restaurar(){
     activarGps();
   }catch(e){}
 }
+try{ $('corr').value = localStorage.getItem(CORR_KEY) || ''; }catch(e){}
 restaurar();
 </script>
 </body>
