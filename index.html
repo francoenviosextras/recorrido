@@ -36,6 +36,8 @@ button.gps{background:#0f766e}
 .pin.fallido{background:#dc2626}
 .pin.sel{background:#fff;color:#111;border-color:#1f6feb;transform:scale(1.35)}
 #panel{padding-top:8px}
+.fila{display:flex;gap:8px;align-items:center;color:#111}
+.num{flex:none;min-width:30px;padding:3px 6px;border-radius:6px;background:#166534;color:#fff;font-weight:700;text-align:center;font-size:15px}
 </style>
 </head>
 <body>
@@ -359,7 +361,7 @@ async function calcularRuta(){
     return r;
   };
   // Con GPS: la ruta arranca en tu posición. Sin GPS: probar varios puntos de inicio.
-  const inicios = conGps ? [0] : [...Array(n).keys()].filter((_,i) => i % Math.ceil(n/12) === 0);
+  const inicios = conGps ? [0] : [...Array(n).keys()].filter((_,i) => i % Math.ceil(n/(n>40 ? 3 : 12)) === 0);
   let ruta = null, mejorCoste = Infinity;
   for(const s of inicios){
     const r = mejorar(vecino(s));
@@ -373,6 +375,18 @@ async function calcularRuta(){
     const r = mejorar([...ruta.slice(0,a), ...ruta.slice(b,d), ...ruta.slice(a,b), ...ruta.slice(d)]);
     const cc = costeRuta(r);
     if(cc < mejorCoste-1e-9){ mejorCoste = cc; ruta = r; }
+  }
+  // Regla "de paso": una parada pegada al tramo A→B se entrega antes de llegar a B
+  for(let i=0; i<ruta.length-1; i++){
+    const A = nodos[ruta[i]], B = nodos[ruta[i+1]], k = Math.cos(A.lat*Math.PI/180);
+    const bx = (B.lng-A.lng)*k*111000, by = (B.lat-A.lat)*111000, largo = bx*bx+by*by;
+    if(!largo) continue;
+    const paso = ruta.slice(i+2).map(x => {
+      const px = (nodos[x].lng-A.lng)*k*111000, py = (nodos[x].lat-A.lat)*111000;
+      const t = (px*bx+py*by)/largo;
+      return {x, t, d:Math.hypot(px-t*bx, py-t*by)};
+    }).filter(p => p.t>0 && p.t<1 && p.d<=60).sort((a,b)=>a.t-b.t).map(p => p.x);
+    if(paso.length) ruta = [...ruta.slice(0,i+1), ...paso, ...ruta.slice(i+1).filter(x => !paso.includes(x))];
   }
   // Totales reales de la ruta
   let km=0, min=0;
@@ -401,13 +415,10 @@ function pintarLista(){
   let html = `<div class="card"><b>${ordenActual.some(s=>s.orden && s.orden!==0) && $('resumen').textContent.startsWith('Total') ? 'Ruta optimizada' : 'Orden original'}</b></div>`;
   ordenActual.forEach((s,i)=>{
     const ubicada = dentroLimites(s.lat, s.lng);
-    const etiqueta = s.paquetes.length>1 ? 'Paquetes' : 'Paquete';
-    const pk = `<span class="pk">${etiqueta} ${s.paquetes.join(', ')}</span>`;
     const clase = !ubicada ? 'sinub' : s.estado==='entregado' ? 'entregado' : s.estado==='fallido' ? 'fallido' : '';
     html += `<div class="stop ${clase}">
-      <div class="stopHead">Parada ${i+1}${ubicada ? '' : ' · <span class="warnTxt">' + (s.lat != null ? 'fuera del radio (' + distKm(CENTRO, s).toFixed(1) + ' km)' : 'sin ubicar') + '</span>'}</div>
-      <div>${pk}</div>
-      <div class="addr">${s.dir}</div>${notaPie(s)}`;
+      <div class="fila"><span class="num">${i+1}</span><span class="stopHead">${s.paquetes.join(', ')} - ${esc(s.dir)}</span></div>
+      ${ubicada ? '' : '<div class="warnTxt">' + (s.lat != null ? 'Fuera del radio' : 'Sin ubicar') + '</div>'}${notaPie(s)}`;
     if(ubicada){
       html += `<button class="ok" onclick="marcar(${i},'entregado')">Entregado</button>
       <button class="bad" onclick="marcar(${i},'fallido')">No entregado</button>
@@ -471,6 +482,10 @@ async function trazar(){
   if(!mapaL || !miPos || !destino){
     if(linea){ linea.remove(); linea = null; } ultimo = null; $('tramo').textContent = ''; return;
   }
+  if(miPos.acc > 200 || distKm(CENTRO, miPos) > 40){
+    if(linea){ linea.remove(); linea = null; } ultimo = null;
+    $('tramo').textContent = 'GPS poco preciso: el recorrido en vivo se verá con el GPS del teléfono.'; return;
+  }
   const desde = {lat:miPos.lat, lng:miPos.lng}, id = destino.lat+','+destino.lng, ahora = Date.now();
   if(ultimo && ultimo.id===id && (ahora-ultimo.t < 8000 || distKm(ultimo.desde, desde) < 0.04)) return;
   const pedido = ultimo = {id, desde, t:ahora};
@@ -499,8 +514,7 @@ function elegir(s){ sel = s; pintarMapa(); }
 function pintarPanel(){
   if(!sel){ $('panel').textContent = 'Toca una parada en el mapa para elegir a cuál ir.'; return; }
   const i = ordenActual.indexOf(sel);
-  $('panel').innerHTML = `<div class="stopHead">Parada ${sel.orden} · Paquete ${sel.paquetes.join(', ')}</div>
-    <div class="addr">${esc(sel.dir)}</div>${notaPie(sel)}
+  $('panel').innerHTML = `<div class="fila"><span class="num">${sel.orden}</span><span class="stopHead">${sel.paquetes.join(', ')} - ${esc(sel.dir)}</span></div>${notaPie(sel)}
     <button onclick="navegar(${i})">Ir a esta parada</button>
     <button class="ok" onclick="marcar(${i},'entregado')">Entregado</button>
     <button class="bad" onclick="marcar(${i},'fallido')">No entregado</button>`;
@@ -508,13 +522,13 @@ function pintarPanel(){
 /* ---------- Guardar el avance (por si el teléfono recarga la página) ---------- */
 const SESION = 'rutaSesion_v1';
 function guardar(){
-  try{ localStorage.setItem(SESION, JSON.stringify({paquetes, ordenActual, texto:$('input').value})); }catch(e){}
+  try{ localStorage.setItem(SESION, JSON.stringify({paquetes, ordenActual, texto:$('input').value, resumen:$('resumen').textContent})); }catch(e){}
 }
 function restaurar(){
   try{
     const g = JSON.parse(localStorage.getItem(SESION));
     if(!g || !g.ordenActual.length) return;
-    paquetes = g.paquetes; paradas = g.ordenActual; ordenActual = paradas; $('input').value = g.texto;
+    paquetes = g.paquetes; paradas = g.ordenActual; ordenActual = paradas; $('input').value = g.texto; $('resumen').textContent = g.resumen || '';
     ['geoCard','optCard','mapCard'].forEach(id => $(id).classList.remove('hidden'));
     pintar();
     activarGps();
